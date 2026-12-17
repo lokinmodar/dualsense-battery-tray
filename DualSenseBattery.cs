@@ -8,7 +8,7 @@ using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Bateria do DualSense")]
-[assembly: AssemblyDescription("Indicador de bateria do controle DualSense conectado por USB")]
+[assembly: AssemblyDescription("Indicador de bateria do controle DualSense por USB ou Bluetooth")]
 
 internal static class Program
 {
@@ -186,7 +186,15 @@ internal sealed class DualSense
     private const int ErrorIoPending = 997;
     private const int WaitTimeout = 258;
     private const int UsbInputReportLength = 64;
+    private const byte DefaultInputReportId = 0x01;
     private const int UsbBatteryOffset = 53;
+    private const int BluetoothInputReportLength = 78;
+    private const byte BluetoothInputReportId = 0x31;
+    private const int BluetoothBatteryOffset = 54;
+    private const byte BluetoothInputCrcSeed = 0xA1;
+    private const byte FirmwareFeatureReportId = 0x20;
+    private const int FirmwareFeatureReportLength = 64;
+    private const int HidStatusSuccess = 0x00110000;
     private const int UsbOutputReportLength = 48;
     private const byte UsbOutputReportId = 0x02;
     private const byte LightbarControl = 1 << 2;
@@ -200,11 +208,11 @@ internal sealed class DualSense
         var hidClass = HidClass;
         uint length;
         if (CM_Get_Device_Interface_List_SizeW(out length, ref hidClass, null, PresentInterfaces) != 0)
-            return new BatteryReading("Falha ao consultar dispositivos USB");
+            return new BatteryReading("Falha ao consultar dispositivos");
 
         var interfaces = new char[length];
         if (CM_Get_Device_Interface_ListW(ref hidClass, null, interfaces, length, PresentInterfaces) != 0)
-            return new BatteryReading("Falha ao consultar dispositivos USB");
+            return new BatteryReading("Falha ao consultar dispositivos");
 
         var paths = new string(interfaces).Split('\0');
         if (litPath != null && !Array.Exists(paths, path => SamePath(path, litPath)))
@@ -217,7 +225,7 @@ internal sealed class DualSense
                 continue;
 
             found = true;
-            var battery = ReadBatteryByte(path);
+            var battery = ReadUsbBattery(path);
             if (battery.HasValue)
             {
                 var reading = DecodeBattery(battery.Value);
@@ -227,7 +235,22 @@ internal sealed class DualSense
         }
 
         ClearLight();
-        return new BatteryReading(found ? "Leitura da bateria indisponível" : "Conecte o controle via USB");
+        foreach (var path in paths)
+        {
+            if (path.Length == 0 || path.StartsWith(UsbInterface, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool bluetooth;
+            var battery = ReadBluetoothBattery(path, out bluetooth);
+            found |= bluetooth;
+            if (battery.HasValue)
+            {
+                var reading = DecodeBattery(battery.Value);
+                return new BatteryReading(reading.Text + " · Bluetooth", reading.Level, reading.Charging);
+            }
+        }
+
+        return new BatteryReading(found ? "Leitura da bateria indisponível" : "Conecte via USB ou Bluetooth");
     }
 
     public void ClearLight()
@@ -273,7 +296,7 @@ internal sealed class DualSense
         return new BatteryReading(range + (state == 1 ? " · carregando" : " · sem carregar"), level, state == 1);
     }
 
-    private static unsafe byte? ReadBatteryByte(string path)
+    private static byte? ReadUsbBattery(string path)
     {
         using (var device = CreateFileW(path, GenericRead, ShareReadWrite, IntPtr.Zero, OpenExisting,
                                          FileFlagOverlapped, IntPtr.Zero))
@@ -281,15 +304,109 @@ internal sealed class DualSense
             if (device.IsInvalid)
                 return null;
 
-            byte* report = stackalloc byte[UsbInputReportLength];
-            var request = new NativeOverlapped();
-            if (ReadFile(device, report, UsbInputReportLength, IntPtr.Zero, &request) == 0 &&
+            var report = new byte[UsbInputReportLength];
+            return ReadInputReport(device, report) == UsbInputReportLength && report[0] == DefaultInputReportId
+                ? (byte?)report[UsbBatteryOffset]
+                : null;
+        }
+    }
+
+    private static byte? ReadBluetoothBattery(string path, out bool found)
+    {
+        HidCapabilities capabilities;
+        found = TryGetBluetoothCapabilities(path, out capabilities);
+        if (!found)
+            return null;
+
+        using (var device = CreateFileW(path, GenericRead, ShareReadWrite, IntPtr.Zero, OpenExisting,
+                                         FileFlagOverlapped, IntPtr.Zero))
+        {
+            if (device.IsInvalid)
+                return null;
+
+            var report = new byte[capabilities.InputLength];
+            uint? received = ReadInputReport(device, report);
+            if (received.GetValueOrDefault() > 0 && report[0] == DefaultInputReportId &&
+                capabilities.FeatureLength >= FirmwareFeatureReportLength)
+            {
+                // A firmware query enables extended Bluetooth reports, which carry the battery byte.
+                var feature = new byte[capabilities.FeatureLength];
+                feature[0] = FirmwareFeatureReportId;
+                if (HidD_GetFeature(device, feature, (uint)feature.Length) == 0)
+                    return null;
+
+                HidD_FlushQueue(device);
+                received = ReadInputReport(device, report);
+            }
+
+            return DecodeBluetoothReport(report, received.GetValueOrDefault());
+        }
+    }
+
+    private static bool TryGetBluetoothCapabilities(string path, out HidCapabilities capabilities)
+    {
+        capabilities = new HidCapabilities();
+        // Zero desired access lets us inspect HID metadata without opening other devices for input.
+        using (var device = CreateFileW(path, 0, ShareReadWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero))
+        {
+            if (device.IsInvalid)
+                return false;
+
+            var attributes = new HidAttributes { Size = (uint)Marshal.SizeOf(typeof(HidAttributes)) };
+            if (HidD_GetAttributes(device, ref attributes) == 0 || attributes.VendorId != 0x054C ||
+                attributes.ProductId != 0x0CE6)
+                return false;
+
+            SafePreparsedData data;
+            byte hasData = HidD_GetPreparsedData(device, out data);
+            using (data)
+            {
+                // This model exposes its gamepad collection as Generic Desktop / Game Pad.
+                return hasData != 0 && HidP_GetCaps(data, out capabilities) == HidStatusSuccess &&
+                    capabilities.UsagePage == 1 && capabilities.Usage == 5 &&
+                    capabilities.InputLength >= BluetoothInputReportLength;
+            }
+        }
+    }
+
+    private static byte? DecodeBluetoothReport(byte[] report, uint received)
+    {
+        if (received < BluetoothInputReportLength || received > report.Length ||
+            report[0] != BluetoothInputReportId)
+            return null;
+
+        // The report ends with the little-endian CRC-32 of the HID input header and payload.
+        int crcOffset = BluetoothInputReportLength - 4;
+        uint crc = UpdateCrc32(uint.MaxValue, BluetoothInputCrcSeed);
+        for (int i = 0; i < crcOffset; i++)
+            crc = UpdateCrc32(crc, report[i]);
+        crc = ~crc;
+        for (int i = 0; i < 4; i++)
+        {
+            if (report[crcOffset + i] != (byte)(crc >> (8 * i)))
+                return null;
+        }
+        return report[BluetoothBatteryOffset];
+    }
+
+    private static uint UpdateCrc32(uint crc, byte value)
+    {
+        crc ^= value;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xEDB88320u);
+        return crc;
+    }
+
+    private static unsafe uint? ReadInputReport(SafeFileHandle device, byte[] report)
+    {
+        var request = new NativeOverlapped();
+        fixed (byte* buffer = report)
+        {
+            if (ReadFile(device, buffer, (uint)report.Length, IntPtr.Zero, &request) == 0 &&
                 Marshal.GetLastWin32Error() != ErrorIoPending)
                 return null;
 
-            return TransferCompleted(device, &request, UsbInputReportLength) && report[0] == 1
-                ? (byte?)report[UsbBatteryOffset]
-                : null;
+            return TransferCompleted(device, &request);
         }
     }
 
@@ -318,16 +435,16 @@ internal sealed class DualSense
                     Marshal.GetLastWin32Error() != ErrorIoPending)
                     return false;
 
-                return TransferCompleted(device, &request, UsbOutputReportLength);
+                return TransferCompleted(device, &request) == UsbOutputReportLength;
             }
         }
     }
 
-    private static unsafe bool TransferCompleted(SafeFileHandle device, NativeOverlapped* request, uint length)
+    private static unsafe uint? TransferCompleted(SafeFileHandle device, NativeOverlapped* request)
     {
         uint transferred;
         if (GetOverlappedResultEx(device, request, out transferred, 1000, 0) != 0)
-            return transferred == length;
+            return transferred;
 
         if (Marshal.GetLastWin32Error() == WaitTimeout)
         {
@@ -335,8 +452,56 @@ internal sealed class DualSense
             // Keep the buffer and OVERLAPPED alive until cancellation completes.
             GetOverlappedResult(device, request, out transferred, 1);
         }
-        return false;
+        return null;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HidAttributes
+    {
+        public uint Size;
+        public ushort VendorId;
+        public ushort ProductId;
+        public ushort Version;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct HidCapabilities
+    {
+        public ushort Usage;
+        public ushort UsagePage;
+        public ushort InputLength;
+        public ushort OutputLength;
+        public ushort FeatureLength;
+        private fixed ushort ReservedAndCounts[27];
+    }
+
+    private sealed class SafePreparsedData : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private SafePreparsedData() : base(true) { }
+
+        protected override bool ReleaseHandle()
+        {
+            return HidD_FreePreparsedData(handle) != 0;
+        }
+    }
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern byte HidD_GetAttributes(SafeFileHandle device, ref HidAttributes attributes);
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern byte HidD_GetPreparsedData(SafeFileHandle device, out SafePreparsedData data);
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern byte HidD_FreePreparsedData(IntPtr data);
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern int HidP_GetCaps(SafePreparsedData data, out HidCapabilities capabilities);
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern byte HidD_GetFeature(SafeFileHandle device, [In, Out] byte[] report, uint length);
+
+    [DllImport("hid.dll", ExactSpelling = true)]
+    private static extern byte HidD_FlushQueue(SafeFileHandle device);
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CM_Get_Device_Interface_List_SizeW(out uint length, ref Guid interfaceClass,
